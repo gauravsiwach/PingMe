@@ -1,0 +1,5 @@
+# This file is handled by root .gitignore
+# Keep this file for Vite-specific ignores if needed
+
+# Local Vite dev files
+*.local

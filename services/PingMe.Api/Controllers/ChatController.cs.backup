@@ -1,0 +1,253 @@
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
+using System.Security.Claims;
+using PingMe.Api.Models;
+using PingMe.Api.DTOs;
+using PingMe.Api.Services;
+using PingMe.Api.Hubs;
+
+namespace PingMe.Api.Controllers
+{
+    [ApiController]
+    [Route("api/[controller]")]
+    [Authorize]
+    public class ChatController : ControllerBase
+    {
+        private readonly IChatService _chatService;
+        private readonly IUserService _userService;
+        private readonly IHubContext<ChatHub> _hubContext;
+
+        public ChatController(IChatService chatService, IUserService userService, IHubContext<ChatHub> hubContext)
+        {
+            _chatService = chatService;
+            _userService = userService;
+            _hubContext = hubContext;
+        }
+
+        [HttpGet("conversations")]
+        public async Task<ActionResult<IEnumerable<ConversationDto>>> GetUserConversations()
+        {
+            try
+            {
+                var userId = GetCurrentUserId();
+                var conversations = await _chatService.GetUserConversationsAsync(userId);
+                return Ok(conversations);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Failed to get conversations: {ex.Message}");
+            }
+        }
+
+        [HttpPost("conversations")]
+        public async Task<ActionResult<ConversationDto>> CreateConversation([FromBody] CreateConversationRequest request)
+        {
+            try
+            {
+                var userId = GetCurrentUserId();
+                
+                if (request.ParticipantIds == null || !request.ParticipantIds.Any())
+                {
+                    return BadRequest("At least one participant is required");
+                }
+
+                // Add current user to participants if not included
+                var participantIds = request.ParticipantIds.ToList();
+                if (!participantIds.Contains(userId))
+                {
+                    participantIds.Add(userId);
+                }
+
+                var conversation = await _chatService.CreateConversationAsync(
+                    request.Name,
+                    request.IsGroup,
+                    participantIds
+                );
+
+                // Notify participants via SignalR
+                foreach (var participantId in participantIds)
+                {
+                    await _hubContext.Clients.User(participantId.ToString())
+                        .SendAsync("ConversationCreated", conversation);
+                }
+
+                return Ok(conversation);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Failed to create conversation: {ex.Message}");
+            }
+        }
+
+        [HttpGet("conversations/{conversationId}/messages")]
+        public async Task<ActionResult<IEnumerable<MessageDto>>> GetConversationMessages(Guid conversationId, [FromQuery] int page = 1, [FromQuery] int pageSize = 50)
+        {
+            try
+            {
+                var userId = GetCurrentUserId();
+                
+                // Verify user is participant in conversation
+                var isParticipant = await _chatService.IsUserInConversationAsync(conversationId, userId);
+                if (!isParticipant)
+                {
+                    return Forbid("You are not a participant in this conversation");
+                }
+
+                var messages = await _chatService.GetConversationMessagesAsync(conversationId, page, pageSize);
+                return Ok(messages);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Failed to get messages: {ex.Message}");
+            }
+        }
+
+        [HttpPost("conversations/{conversationId}/messages")]
+        public async Task<ActionResult<MessageDto>> SendMessage(Guid conversationId, [FromBody] SendMessageRequest request)
+        {
+            try
+            {
+                var userId = GetCurrentUserId();
+                
+                // Verify user is participant in conversation
+                var isParticipant = await _chatService.IsUserInConversationAsync(conversationId, userId);
+                if (!isParticipant)
+                {
+                    return Forbid("You are not a participant in this conversation");
+                }
+
+                if (string.IsNullOrWhiteSpace(request.Content))
+                {
+                    return BadRequest("Message content is required");
+                }
+
+                var message = await _chatService.SendMessageAsync(conversationId, userId, request.Content);
+
+                // Send real-time notification via SignalR
+                await _hubContext.Clients.Group($"conversation_{conversationId}")
+                    .SendAsync("MessageReceived", message);
+
+                return Ok(message);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Failed to send message: {ex.Message}");
+            }
+        }
+
+        [HttpPost("messages/{messageId}/reactions")]
+        public async Task<ActionResult> AddReaction(Guid messageId, [FromBody] AddReactionRequest request)
+        {
+            try
+            {
+                var userId = GetCurrentUserId();
+
+                if (string.IsNullOrWhiteSpace(request.Emoji))
+                {
+                    return BadRequest("Emoji is required");
+                }
+
+                await _chatService.AddMessageReactionAsync(messageId, userId, request.Emoji);
+
+                // Get the message to find conversation for SignalR notification
+                var message = await _chatService.GetMessageByIdAsync(messageId);
+                if (message != null)
+                {
+                    await _hubContext.Clients.Group($"conversation_{message.ConversationId}")
+                        .SendAsync("ReactionAdded", new { MessageId = messageId, UserId = userId, Emoji = request.Emoji });
+                }
+
+                return Ok();
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Failed to add reaction: {ex.Message}");
+            }
+        }
+
+        [HttpDelete("messages/{messageId}/reactions/{emoji}")]
+        public async Task<ActionResult> RemoveReaction(Guid messageId, string emoji)
+        {
+            try
+            {
+                var userId = GetCurrentUserId();
+                await _chatService.RemoveMessageReactionAsync(messageId, userId, emoji);
+
+                // Get the message to find conversation for SignalR notification
+                var message = await _chatService.GetMessageByIdAsync(messageId);
+                if (message != null)
+                {
+                    await _hubContext.Clients.Group($"conversation_{message.ConversationId}")
+                        .SendAsync("ReactionRemoved", new { MessageId = messageId, UserId = userId, Emoji = emoji });
+                }
+
+                return Ok();
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Failed to remove reaction: {ex.Message}");
+            }
+        }
+
+        [HttpGet("users/search")]
+        public async Task<ActionResult<IEnumerable<UserDto>>> SearchUsers([FromQuery] string query)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(query))
+                {
+                    return BadRequest("Search query is required");
+                }
+
+                var users = await _userService.SearchUsersAsync(query);
+                return Ok(users);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Failed to search users: {ex.Message}");
+            }
+        }
+
+        [HttpGet("users/online")]
+        public async Task<ActionResult<IEnumerable<UserDto>>> GetOnlineUsers()
+        {
+            try
+            {
+                var users = await _userService.GetOnlineUsersAsync();
+                return Ok(users);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Failed to get online users: {ex.Message}");
+            }
+        }
+
+        private Guid GetCurrentUserId()
+        {
+            var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrEmpty(userIdClaim))
+            {
+                throw new UnauthorizedAccessException("User ID not found in token");
+            }
+            return Guid.Parse(userIdClaim);
+        }
+    }
+
+    public class CreateConversationRequest
+    {
+        public string Name { get; set; }
+        public bool IsGroup { get; set; }
+        public IEnumerable<Guid> ParticipantIds { get; set; }
+    }
+
+    public class SendMessageRequest
+    {
+        public string Content { get; set; }
+    }
+
+    public class AddReactionRequest
+    {
+        public string Emoji { get; set; }
+    }
+}

@@ -1,0 +1,46 @@
+# .NET Core specific ignores for services directory
+
+# Build outputs
+bin/
+obj/
+out/
+
+# User-specific files
+*.user
+*.suo
+*.cache
+*.docstates
+
+# NuGet packages
+packages/
+*.nupkg
+*.snupkg
+
+# Entity Framework
+Migrations/
+
+# ASP.NET Core
+wwwroot/dist/
+wwwroot/css/
+wwwroot/js/
+
+# Logs
+Logs/
+logs/
+*.log
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment specific config
+appsettings.Production.json
+appsettings.Staging.json
+
+# Secrets
+secrets.json
+*.pfx
+*.p12
+*.key
+*.pem
